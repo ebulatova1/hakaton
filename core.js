@@ -82,17 +82,128 @@ function exportSchedule(state,from,to,dept=''){
 }
 function exportCoverage(state,from,to,dept=''){const rows=[['Дата','Отдел','Начало интервала','Потребность','Работающие сотрудники','Дефицит','Избыток']];for(const r of coverage(state,from,to,dept).rows)rows.push([r.date,r.dept,clock(r.start),r.need,r.working,r.shortage,r.extra]);return csv(rows)}
 function compare(a,b){return {before:a?.stats||null,after:b?.stats||null}}
-function plan(state,from,to,dept=''){if(from>to||shiftDiff(from,to)>34)throw Error('Период планирования должен быть не длиннее 35 дней');const draft=structuredClone(state);let warnings=[];const before=coverage(state,from,to,dept);const departments=departmentsOn(state,from,to).filter(d=>!dept||d===dept);
- for(let date=from;date<=to;date=shiftDate(date,1))for(const d of departments){const people=draft.employees.filter(e=>membershipOn(draft,e,date).dept===d);for(const e of people){const k=key(e.id,date),s=draft.schedule[k];if(s?.status==='vacation'||s?.status==='sick')continue;if(s?.status==='work'){const errs=violates(s,draft);if(errs.length)warnings.push(`${date} ${e.name}: ${errs.join(', ')}`)}draft.schedule[k]={date,id:e.id,status:'off',start:null,end:null,breakStart:null,breakEnd:null}}
- // Greedy: repeatedly choose one admissible employee shift with greatest deficit reduction.
- let iterations=0;while(iterations++<people.length){const cov=coverage(draft,date,date,d),base=cov.stats.deficitHours;if(base<=0)break;let best=null;
- for(const e of people){const k=key(e.id,date),s=draft.schedule[k];if(s?.status==='vacation'||s?.status==='sick'||s?.status==='work'||!activeOn(draft,e,date))continue;const duration=e.end-e.start,breakDur=e.breakEnd-e.breakStart,offset=e.breakStart-e.start;if(duration<=0||breakDur<=0)continue;
- for(let begin=draft.rules.open;begin+duration<=draft.rules.close;begin+=30){for(let breakOffset of [offset,Math.max(0,offset-30),offset+30]){const bs=begin+breakOffset,be=bs+breakDur;if(bs<begin||be>begin+duration||bs%30!==0)continue;const candidate={id:e.id,date,status:'work',start:begin,end:begin+duration,breakStart:bs,breakEnd:be};if(violates(candidate,draft).length)continue;draft.schedule[k]=candidate;let gain=0,extra=cov.stats.excessHours;for(const interval of cov.rows){if(interval.need===null||interval.start<begin||interval.start+30>begin+duration||interval.start<be&&interval.start+30>bs)continue;gain+=Math.min(1,Math.max(0,interval.need-interval.working))*.5;extra+=(Math.max(0,interval.working+1-interval.need)-Math.max(0,interval.working-interval.need))*.5}draft.schedule[k]=s;if(gain>1e-8&&(!best||gain>best.gain+1e-8||(Math.abs(gain-best.gain)<1e-8&&extra<best.extra)))best={k,candidate,gain,extra};}}
+/** Plan is a draft only: no mutation of the supplied state, no persistence. */
+function plan(state,from,to,dept=''){
+ if(from>to||shiftDiff(from,to)>34)throw Error('Период планирования должен быть не длиннее 35 дней');
+ const draft=structuredClone(state),warnings=[],changes=[],departments=departmentsOn(state,from,to).filter(d=>!dept||d===dept);
+ const before=coverage(state,from,to,dept);
+ // Isolate each day and department: an improvement in one team cannot conceal a loss in another.
+ for(let date=from;date<=to;date=shiftDate(date,1))for(const d of departments){
+   const people=draft.employees.filter(e=>membershipOn(draft,e,date).dept===d&&activeOn(draft,e,date));
+  const first=coverage(state,date,date,d).rows;
+  if(!first.some(r=>r.need!==null)){warnings.push(`Нет прогноза: ${d}, ${date}. График сохранён.`);continue}
+ for(const e of draft.employees.filter(e=>membershipOn(draft,e,date).dept===d&&!activeOn(draft,e,date))){
+   const k=key(e.id,date),old=draft.schedule[k];
+   if(old?.status==='work'){
+    const after={id:e.id,date,status:'off',start:null,end:null,breakStart:null,breakEnd:null};
+    draft.schedule[k]=after;
+    changes.push({id:e.id,name:e.name,dept:d,date,before:structuredClone(old),after,type:'Назначение выходного',reason:'Удаление смены неактивного сотрудника'});
+   }
+  }
+  const originalUnknown=new Map(first.filter(r=>r.need===null).map(r=>[r.start,r.working]));
+  if(originalUnknown.size)warnings.push(`Частичный прогноз: ${d}, ${date}, неизвестных интервалов: ${originalUnknown.size}.`);
+  const existingProblems=people.flatMap(e=>{const x=draft.schedule[key(e.id,date)];return x?.status==='work'?violates(x,draft).map(error=>`${e.name}: ${error}`):[]});
+  if(existingProblems.length){warnings.push(`Конфликт исходного графика: ${d}, ${date}: ${existingProblems.slice(0,2).join('; ')}. Требуется ручное исправление.`);continue}
+  const candidatesFor=(e,old)=>{
+   const list=[];if(old?.status==='work')list.push({id:e.id,date,status:'off',start:null,end:null,breakStart:null,breakEnd:null});
+   const patterns=[{start:e.start,end:e.end,breakStart:e.breakStart,breakEnd:e.breakEnd}];
+   if(old?.status==='work')patterns.unshift(old);
+   for(const pattern of patterns){
+    const duration=pattern.end-pattern.start;if(!Number.isInteger(duration)||duration<=0)continue;
+    const breakDuration=pattern.breakStart===null?null:pattern.breakEnd-pattern.breakStart;
+    const breakOffset=pattern.breakStart===null?null:pattern.breakStart-pattern.start;
+    for(let start=draft.rules.open;start+duration<=draft.rules.close;start+=30){
+     for(const delta of breakDuration===null?[0]:[-30,0,30]){
+      const bs=breakDuration===null?null:start+breakOffset+delta,be=bs===null?null:bs+breakDuration;
+      if(!validSpan(start,start+duration,bs,be))continue;
+      list.push({id:e.id,date,status:'work',start,end:start+duration,breakStart:bs,breakEnd:be});
+     }
+    }
+   }
+   return list;
+  };
+  function score(rows){let deficit=0,excess=0;for(const r of rows)if(r.need!==null){deficit+=r.shortage;excess+=r.extra}return {deficit,excess}}
+  function changedIntervals(old,candidate,rows){
+   const present=(shift,slot)=>shift?.status==='work'&&shift.start<=slot&&shift.end>=slot+30&&!(shift.breakStart!==null&&shift.breakStart<slot+30&&shift.breakEnd>slot);
+   let deficit=0,excess=0;
+   for(const r of rows){const working=r.working-Number(present(old,r.start))+Number(present(candidate,r.start));
+    if(r.need===null){if(working<(originalUnknown.get(r.start)||0))return null;continue}
+    deficit+=Math.max(0,r.need-working);excess+=Math.max(0,working-r.need);
+   }
+   return {deficit,excess};
+  }
+  // Use strictly improving moves. Never reset every shift to a day off.
+  for(let pass=0;pass<2;pass++){
+   let improved=false;
+   for(const e of people){
+    const k=key(e.id,date),old=draft.schedule[k]||null;
+    if(old&&['vacation','sick'].includes(old.status))continue;
+    if(draft.availability[k]?.available===false)continue;
+    const rows=coverage(draft,date,date,d).rows,current=score(rows);
+    let best=null;
+    for(const candidate of candidatesFor(e,old)){
+     if(JSON.stringify(candidate)===JSON.stringify(old))continue;
+     if(candidate.status==='work'){
+      if(!availabilityOK(candidate,e,draft.availability[k],draft))continue;
+      const prev=draft.schedule[k];draft.schedule[k]=candidate;
+      const errs=violates(candidate,draft);
+      if(prev)draft.schedule[k]=prev;else delete draft.schedule[k];
+      if(errs.length)continue;
+     }
+     const next=changedIntervals(old,candidate,rows);if(!next)continue;
+     if(next.deficit>current.deficit||next.deficit===current.deficit&&next.excess>=current.excess)continue;
+     if(!best||next.deficit<best.next.deficit||next.deficit===best.next.deficit&&next.excess<best.next.excess)best={candidate,next};
+    }
+    if(best){
+     const previous=structuredClone(old),selected=best.candidate;
+     draft.schedule[k]=selected;
+     const deltaDeficit=(current.deficit-best.next.deficit)*.5,deltaExcess=(current.excess-best.next.excess)*.5;
+     changes.push({id:e.id,name:e.name,dept:d,date,before:previous,after:structuredClone(selected),type:!previous||previous.status!=='work'?'Назначение смены':selected.status==='off'?'Назначение выходного':'Изменение смены',reason:deltaDeficit>0?`Сокращение дефицита на ${deltaDeficit} чел.-ч`:deltaExcess>0?`Сокращение избытка на ${deltaExcess} чел.-ч`:'Оптимизация графика'});
+     improved=true;
+    }
+   }
+   if(!improved)break;
+  }
  }
- if(!best)break;draft.schedule[best.k]=best.candidate;}
+ const actualChanges=[...new Map(changes.map(x=>[key(x.id,x.date),x])).values()].filter(x=>JSON.stringify(state.schedule[key(x.id,x.date)]||null)!==JSON.stringify(draft.schedule[key(x.id,x.date)]||null)).map(x=>{
+  const old=state.schedule[key(x.id,x.date)]||null;
+  const b=coverage(state,x.date,x.date,x.dept).stats,a=coverage(draft,x.date,x.date,x.dept).stats;
+  return {...x,before:old,after:structuredClone(draft.schedule[key(x.id,x.date)]||null),type:x.after?.status==='off'?'Назначение выходного':old?.status==='work'?'Изменение смены':'Назначение смены',reason:b.deficitHours>a.deficitHours?'Снижение дефицита (совокупный эффект изменений отдела за день)':b.excessHours>a.excessHours?'Снижение избытка (совокупный эффект изменений отдела за день)':'Устранение недопустимой смены'};
+ });
+ const after=coverage(draft,from,to,dept);
+ // Validate global guarantees and every department independently.
+ const byDepartment=departments.map(d=>({dept:d,before:coverage(state,from,to,d).stats,after:coverage(draft,from,to,d).stats}));
+ for(const row of byDepartment){
+  if(row.after.deficitHours>row.before.deficitHours+1e-8||row.before.coveragePct!==null&&row.after.coveragePct+1e-8<row.before.coveragePct)throw Error(`План ухудшает покрытие отдела ${row.dept}`);
  }
- const invalid=[];for(const s of Object.values(draft.schedule))if(s.status==='work'&&s.date>=from&&s.date<=to&&(!dept||membershipOn(draft,draft.employees.find(e=>e.id===s.id)||{id:s.id,dept:'',group:''},s.date).dept===dept)){let v=violates(s,draft);if(v.length)invalid.push(`${s.id} ${s.date}: ${v.join(', ')}`)}if(invalid.length)throw Error('Невозможно применить график с нарушениями: '+invalid.slice(0,4).join('; '));
- const after=coverage(draft,from,to,dept);draft.previous=before.stats;draft.latest=after.stats;draft.lastComparison={from,to,dept,before:before.stats,after:after.stats};return {draft,before:before.stats,after:after.stats,warnings:warnings.slice(0,20)};
+ const baselineViolations=issues(state,from,to,dept).items.filter(x=>x.category==='constraint');
+ const afterViolations=issues(draft,from,to,dept).items.filter(x=>x.category==='constraint');
+ const baselineIds=new Set(baselineViolations.map(x=>x.id));
+ const newErrors=afterViolations.filter(x=>!baselineIds.has(x.id));
+ if(newErrors.length)throw Error('План создаёт нарушение: '+newErrors[0].description);
+ draft.previous=before.stats;draft.latest=after.stats;
+ draft.lastComparison={from,to,dept,before:before.stats,after:after.stats,byDepartment,changes:actualChanges,warnings};
+ return {draft,before:before.stats,after:after.stats,byDepartment,changes:actualChanges,warnings};
+}
+/** Unified diagnostics for the violations centre and scheduler safety checks. */
+function issues(state,from,to,dept=''){
+ const items=[],seen=new Set();
+ function add(item){const id=[item.category,item.type,item.date,item.dept,item.employeeId||'',item.interval??'',item.description].join('|');if(!seen.has(id)){seen.add(id);items.push({id,...item})}}
+ for(const s of Object.values(state.schedule)){
+  if(s.status!=='work'||s.date<from||s.date>to)continue;
+  const e=state.employees.find(x=>x.id===s.id),org=e?membershipOn(state,e,s.date):{dept:''};
+  if(dept&&org.dept!==dept)continue;
+  for(const description of violates(s,state))add({category:'constraint',type:'Ограничение графика',date:s.date,dept:org.dept,group:e?membershipOn(state,e,s.date).group:'',employeeId:s.id,employee:e?.name||s.id,interval:clock(s.start),description});
+ }
+ const cov=coverage(state,from,to,dept);
+ for(const r of cov.rows){
+  if(r.need===null)add({category:'forecast',type:'Нет прогноза',date:r.date,dept:r.dept,interval:clock(r.start),description:'Прогноз для интервала отсутствует'});
+  else{
+   if(r.shortage>0)add({category:'coverage',type:'Дефицит',date:r.date,dept:r.dept,interval:clock(r.start),description:`Не хватает ${r.shortage} сотрудников`});
+   if(r.extra>0)add({category:'coverage',type:'Избыток',date:r.date,dept:r.dept,interval:clock(r.start),description:`Избыток ${r.extra} сотрудников`});
+  }
+ }
+ return {items,summary:{constraints:items.filter(i=>i.category==='constraint').length,deficits:items.filter(i=>i.type==='Дефицит').length,surpluses:items.filter(i=>i.type==='Избыток').length,unknown:items.filter(i=>i.category==='forecast').length}};
 }
 function shiftDiff(a,b){return Math.round((Date.parse(b+'T00:00:00Z')-Date.parse(a+'T00:00:00Z'))/86400000)}
-module.exports={parseImport,dateISO,minutes,clock,key,fkey,required,validSpan,violates,coverage,plan,exportSchedule,exportCoverage,shiftDate,shiftDiff,DEFAULTS,statuses,compare,activeOn,dateRangeActive,membershipOn,departmentsOn};
+module.exports={parseImport,dateISO,minutes,clock,key,fkey,required,validSpan,violates,coverage,plan,exportSchedule,exportCoverage,shiftDate,shiftDiff,DEFAULTS,statuses,compare,activeOn,dateRangeActive,membershipOn,departmentsOn,issues,availabilityOK};

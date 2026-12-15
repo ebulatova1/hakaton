@@ -92,6 +92,7 @@ function openStore(options={}){
     for(const f of Object.values(state.forecast))forecast.run(f.date,f.dept,f.start,f.calls,f.aht,f.productivity);
     const setting=sql.prepare('INSERT INTO settings VALUES(?,?)');
     for(const key of ['rules','previous','latest','lastComparison','importDate'])setting.run(key,textJSON(state[key]));
+    if(state.leaveAvailability&&Object.keys(state.leaveAvailability).length)setting.run('leaveAvailability',textJSON(state.leaveAvailability));
   }
   function save(state,action='update',description='',changes={},restoreFrom=null){
     validateShape(state);
@@ -129,7 +130,19 @@ function openStore(options={}){
     const version=save(state,'restore',`Восстановление версии #${id}`,{restoredVersion:id},id);
     return {state,version};
   }
+  function lastVersion(){return Number(sql.prepare('SELECT MAX(id) AS id FROM event_history').get().id||0)}
+  function undo(expectedVersion){
+    const latest=sql.prepare('SELECT id,action,description FROM event_history ORDER BY id DESC LIMIT 1').get();
+    if(!latest||latest.id!==expectedVersion)throw Error('Состояние изменилось. Откройте историю и повторите проверку.');
+    if(!['shift','availability','activity','employee','forecast','plan'].includes(latest.action))throw Error('Последняя операция не поддерживает быструю отмену. Воспользуйтесь историей.');
+    const before=sql.prepare('SELECT snapshot FROM event_history WHERE id<? ORDER BY id DESC LIMIT 1').get(latest.id);
+    if(!before)throw Error('Предыдущее состояние не найдено');
+    const state=JSON.parse(zlib.gunzipSync(before.snapshot).toString('utf8'));
+    state.memberships ||= [];state.activity ||= {};state.leaveAvailability ||= {};
+    const version=save(state,'undo',`Отмена действия #${latest.id}: ${latest.description}`,{undoneVersion:latest.id},latest.id);
+    return {state,version,undoneVersion:latest.id};
+  }
   function count(){return sql.prepare('SELECT COUNT(*) AS n FROM event_history').get().n}
-  return {sql,read,save,restore,history,count,close:()=>sql.close(),file};
+  return {sql,read,save,restore,undo,lastVersion,history,count,close:()=>sql.close(),file};
 }
 module.exports={openStore};
