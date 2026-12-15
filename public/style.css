@@ -60,3 +60,5 @@
 .tl-need{background:#a8e2dc}.tl-before{background:#9daeb0}.tl-after{background:#087f83}
 .tl-unknown{color:#ab6321;background:#fff2e2;padding:2px 6px;border-radius:4px}
 @media(max-width:850px){.issue-stats,.preview-stats{grid-template-columns:repeat(2,minmax(0,1fr))}.preview-overlay{padding:12px}.preview-heading{flex-direction:column}.undo-action{font-size:0}.undo-action:first-letter{font-size:15px}}
+.toast-undo{margin-left:11px;color:#fff;background:transparent;border:1px solid #ffffff99;border-radius:6px;padding:4px 8px;font-size:12px;font-weight:650}
+.toast-undo:hover{background:#ffffff22}
