@@ -5,7 +5,7 @@ const path = require('node:path');
 const zlib = require('node:zlib');
 const { DatabaseSync } = require('node:sqlite');
 
-const VERSION = 1;
+const VERSION = 2;
 function textJSON(value){return JSON.stringify(value ?? null)}
 function parseJSON(value, fallback=null){return value == null ? fallback : JSON.parse(value)}
 function openStore(options={}){
@@ -34,6 +34,14 @@ function openStore(options={}){
       available INTEGER NOT NULL CHECK(available IN (0,1)), start_min INTEGER, end_min INTEGER,
       reason TEXT NOT NULL DEFAULT '', PRIMARY KEY(employee_id,date)
     );
+    CREATE TABLE IF NOT EXISTS employee_activity (
+      employee_id TEXT NOT NULL REFERENCES employees(id), date TEXT NOT NULL,
+      active INTEGER NOT NULL CHECK(active IN (0,1)), PRIMARY KEY(employee_id,date)
+    );
+    CREATE TABLE IF NOT EXISTS employee_memberships (
+      employee_id TEXT NOT NULL REFERENCES employees(id), effective_from TEXT NOT NULL,
+      dept TEXT NOT NULL, group_name TEXT NOT NULL, PRIMARY KEY(employee_id,effective_from)
+    );
     CREATE TABLE IF NOT EXISTS forecasts (
       date TEXT NOT NULL, dept TEXT NOT NULL, start_min INTEGER NOT NULL,
       calls INTEGER NOT NULL, aht REAL NOT NULL, productivity REAL NOT NULL,
@@ -51,8 +59,9 @@ function openStore(options={}){
   if(!sql.prepare('SELECT version FROM schema_versions LIMIT 1').get()){
     sql.prepare('INSERT INTO schema_versions(version) VALUES (?)').run(VERSION);
   }
-  if(sql.prepare('SELECT MAX(version) AS version FROM schema_versions').get().version !== VERSION)
-    throw Error('Несовместимая версия базы WFM');
+  const currentVersion=sql.prepare('SELECT MAX(version) AS version FROM schema_versions').get().version;
+  if(currentVersion===1)sql.exec('UPDATE schema_versions SET version=2 WHERE version=1');
+  else if(currentVersion!==VERSION)throw Error('Несовместимая версия базы WFM');
   // Preserve the original JSON as backup; read it only on first-ever database initialization.
   const hasState=!!sql.prepare("SELECT 1 AS found FROM settings WHERE key='importDate'").get();
   if(!hasState && fs.existsSync(legacy)){
@@ -65,7 +74,7 @@ function openStore(options={}){
     if(!state || !Array.isArray(state.employees) || !state.schedule || !state.forecast || !state.availability || !state.rules || !state.importDate)throw Error('Некорректная структура состояния для сохранения');
   }
   function persist(state){
-    const del=['shifts','original_shifts','availability','forecasts','employees','settings'];
+    const del=['shifts','original_shifts','availability','employee_activity','employee_memberships','forecasts','employees','settings'];
     for(const table of del)sql.exec(`DELETE FROM ${table}`);
     const employee=sql.prepare('INSERT INTO employees VALUES(?,?,?,?,?,?,?,?,?)');
     for(const e of state.employees)employee.run(e.id,e.name,e.dept,e.group||'',e.active?1:0,e.start,e.end,e.breakStart,e.breakEnd);
@@ -75,6 +84,10 @@ function openStore(options={}){
     putShifts(state.schedule,shift);putShifts(state.original,original);
     const availability=sql.prepare('INSERT INTO availability VALUES(?,?,?,?,?,?)');
     for(const a of Object.values(state.availability))availability.run(a.id,a.date,a.available?1:0,a.from??null,a.to??null,a.reason||'');
+    const activity=sql.prepare('INSERT INTO employee_activity VALUES(?,?,?)');
+    for(const [k,v] of Object.entries(state.activity||{})){const ix=k.lastIndexOf('|');activity.run(k.slice(0,ix),k.slice(ix+1),v?1:0)}
+    const membership=sql.prepare('INSERT INTO employee_memberships VALUES(?,?,?,?)');
+    for(const m of state.memberships||[])membership.run(m.id,m.from,m.dept,m.group);
     const forecast=sql.prepare('INSERT INTO forecasts VALUES(?,?,?,?,?,?)');
     for(const f of Object.values(state.forecast))forecast.run(f.date,f.dept,f.start,f.calls,f.aht,f.productivity);
     const setting=sql.prepare('INSERT INTO settings VALUES(?,?)');
@@ -93,11 +106,13 @@ function openStore(options={}){
   }
   function read(){
     if(!sql.prepare("SELECT 1 AS found FROM settings WHERE key='importDate'").get())return null;
-    const state={employees:[],schedule:{},original:{},availability:{},forecast:{}};
+    const state={employees:[],schedule:{},original:{},availability:{},activity:{},memberships:[],forecast:{}};
     for(const r of sql.prepare('SELECT * FROM employees ORDER BY id').all())state.employees.push({id:r.id,name:r.name,dept:r.dept,group:r.group_name,active:!!r.active,start:r.start_min,end:r.end_min,breakStart:r.break_start,breakEnd:r.break_end});
     function getShift(table,target){for(const r of sql.prepare(`SELECT * FROM ${table}`).all()){const s={id:r.employee_id,date:r.date,status:r.status,start:r.start_min,end:r.end_min,breakStart:r.break_start,breakEnd:r.break_end};target[s.id+'|'+s.date]=s}}
     getShift('shifts',state.schedule);getShift('original_shifts',state.original);
     for(const r of sql.prepare('SELECT * FROM availability').all()){const a={id:r.employee_id,date:r.date,available:!!r.available,from:r.start_min,to:r.end_min,reason:r.reason};state.availability[a.id+'|'+a.date]=a}
+    for(const r of sql.prepare('SELECT * FROM employee_activity').all())state.activity[r.employee_id+'|'+r.date]=!!r.active;
+    for(const r of sql.prepare('SELECT * FROM employee_memberships ORDER BY employee_id,effective_from').all())state.memberships.push({id:r.employee_id,from:r.effective_from,dept:r.dept,group:r.group_name});
     for(const r of sql.prepare('SELECT * FROM forecasts').all()){const f={date:r.date,dept:r.dept,start:r.start_min,calls:r.calls,aht:r.aht,productivity:r.productivity};state.forecast[f.date+'|'+f.dept+'|'+f.start]=f}
     for(const r of sql.prepare('SELECT * FROM settings').all()){const value=parseJSON(r.value_json);if(r.key==='lastComparison' && value===null)continue;state[r.key]=value}
     return state;
@@ -110,7 +125,7 @@ function openStore(options={}){
     if(!Number.isSafeInteger(id)||id<1)throw Error('Неверный номер версии');
     const row=sql.prepare('SELECT snapshot FROM event_history WHERE id=?').get(id);
     if(!row)throw Error('Версия расписания не найдена');
-    const state=JSON.parse(zlib.gunzipSync(row.snapshot).toString('utf8'));
+    const state=JSON.parse(zlib.gunzipSync(row.snapshot).toString('utf8'));state.memberships ||= [];
     const version=save(state,'restore',`Восстановление версии #${id}`,{restoredVersion:id},id);
     return {state,version};
   }
